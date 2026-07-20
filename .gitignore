@@ -5,3 +5,6 @@ data/
 data_demo/
 runs/
 *.npy
+*.pt
+training_history.json
+best_model.pt
