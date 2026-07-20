@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.amp import GradScaler
 from torch.utils.data import DataLoader
 
 from .config import TrainConfig
@@ -60,7 +61,32 @@ def _resolve_device(cfg: TrainConfig) -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def make_loader(dataset: BalanceDataset, cfg: TrainConfig, shuffle: bool) -> DataLoader:
+def _auto(flag: bool | None, on_cuda: bool) -> bool:
+    """Tri-state resolver: None -> enabled iff on CUDA; else the explicit value."""
+    return on_cuda if flag is None else bool(flag)
+
+
+def resolve_runtime(cfg: TrainConfig) -> dict:
+    """Resolve the effective device + GPU-acceleration switches for `cfg`.
+
+    Returns a dict with ``device``, ``amp``, ``amp_dtype``, ``pin_memory``,
+    ``cudnn_benchmark``. AMP is only ever enabled on CUDA (CPU/GPU fp16 autocast
+    with a scaler brings no benefit on CPU), so this is what actually runs.
+    """
+    device = _resolve_device(cfg)
+    on_cuda = device.type == "cuda"
+    amp = _auto(cfg.amp, on_cuda) and on_cuda
+    return {
+        "device": device,
+        "amp": amp,
+        "amp_dtype": torch.float16 if cfg.amp_dtype == "float16" else torch.bfloat16,
+        "pin_memory": _auto(cfg.pin_memory, on_cuda) and on_cuda,
+        "cudnn_benchmark": _auto(cfg.cudnn_benchmark, on_cuda) and not cfg.deterministic,
+    }
+
+
+def make_loader(dataset: BalanceDataset, cfg: TrainConfig, shuffle: bool,
+                pin_memory: bool = False) -> DataLoader:
     return DataLoader(
         dataset,
         batch_size=cfg.batch_size,
@@ -68,7 +94,8 @@ def make_loader(dataset: BalanceDataset, cfg: TrainConfig, shuffle: bool) -> Dat
         num_workers=cfg.num_workers,
         collate_fn=collate,
         drop_last=False,
-        pin_memory=False,
+        pin_memory=pin_memory,
+        persistent_workers=cfg.persistent_workers and cfg.num_workers > 0,
     )
 
 
@@ -78,19 +105,23 @@ def evaluate(
     loader: DataLoader,
     device: torch.device,
     inverse_target=None,
+    amp: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
 ) -> tuple[dict[str, float], np.ndarray, np.ndarray]:
     """Run the model over `loader`; return (metrics, y_true, y_pred).
 
     `inverse_target` (callable, e.g. ``Preprocessor.inverse_target``) maps scaled
     predictions/targets back to the original balance scale before metrics; if
-    None the values are used as-is.
+    None the values are used as-is. `amp` runs the forward pass under autocast
+    (predictions are cast back to float32 before leaving the GPU).
     """
     model.eval()
     preds, trues = [], []
     for batch in loader:
         batch = move_batch(batch, device)
-        out = model.predict(batch)
-        preds.append(out.detach().cpu().numpy())
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+            out = model.predict(batch)
+        preds.append(out.float().detach().cpu().numpy())
         trues.append(batch["target"].detach().cpu().numpy())
     y_pred = np.concatenate(preds).reshape(-1)
     y_true = np.concatenate(trues).reshape(-1)
@@ -132,27 +163,44 @@ def train_model(
     cfg = cfg or TrainConfig()
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
+
+    # Resolve device + GPU-acceleration switches (all no-ops on CPU).
+    rt = resolve_runtime(cfg)
+    device, amp, amp_dtype = rt["device"], rt["amp"], rt["amp_dtype"]
     if cfg.deterministic:
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+    else:
+        torch.backends.cudnn.benchmark = rt["cudnn_benchmark"]
 
-    device = _resolve_device(cfg)
     model.to(device)
+    # Run the (optionally compiled) module for forward/backward, but always
+    # snapshot/restore weights through the original module so checkpoints keep
+    # clean keys (torch.compile otherwise prefixes them with "_orig_mod.").
+    base_model = model
+    run_model = torch.compile(model) if cfg.compile else model
 
-    train_loader = make_loader(train_dataset, cfg, shuffle=True)
-    holdout_loader = make_loader(holdout_dataset, cfg, shuffle=False)
+    train_loader = make_loader(train_dataset, cfg, shuffle=True, pin_memory=rt["pin_memory"])
+    holdout_loader = make_loader(holdout_dataset, cfg, shuffle=False, pin_memory=rt["pin_memory"])
 
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+        run_model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
     scheduler = _build_scheduler(optimizer, cfg)
     loss_fn = nn.MSELoss()
+    # GradScaler stabilises fp16 gradients; disabled (pass-through) off-CUDA/no-AMP.
+    scaler = GradScaler(device.type, enabled=amp)
+
+    if cfg.verbose:
+        print(f"runtime: device={device.type} amp={amp} "
+              f"({cfg.amp_dtype if amp else 'off'}) pin_memory={rt['pin_memory']} "
+              f"cudnn_benchmark={torch.backends.cudnn.benchmark} compile={cfg.compile}")
 
     lower_better = cfg.monitor in ("rmse", "mae", "nmad")
     best_score = math.inf if lower_better else -math.inf
     # CPU clone (matches the per-epoch snapshot below) so best_state is always
     # portable, even in the pathological no-improvement case.
-    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    best_state = {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
     best_epoch = 0
     best_metrics: dict[str, float] = {}
     history: list[dict] = []
@@ -161,25 +209,29 @@ def train_model(
 
     for epoch in range(1, cfg.max_epochs + 1):
         # ---- train ----
-        model.train()
+        run_model.train()
         running = 0.0
         n_seen = 0
         for batch in train_loader:
             batch = move_batch(batch, device)
-            optimizer.zero_grad()
-            pred = model.predict(batch)
-            loss = loss_fn(pred, batch["target"])
-            loss.backward()
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+                pred = run_model.predict(batch)
+                loss = loss_fn(pred, batch["target"])
+            scaler.scale(loss).backward()
             if cfg.grad_clip is not None:
+                scaler.unscale_(optimizer)          # clip on real (unscaled) grads
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             bs = batch["target"].size(0)
             running += loss.item() * bs
             n_seen += bs
         train_loss = running / max(1, n_seen)
 
         # ---- evaluate (original scale) ----
-        holdout_metrics, _, _ = evaluate(model, holdout_loader, device, inverse_target)
+        holdout_metrics, _, _ = evaluate(run_model, holdout_loader, device,
+                                         inverse_target, amp, amp_dtype)
 
         cur_lr = optimizer.param_groups[0]["lr"]
         record = {
@@ -189,7 +241,8 @@ def train_model(
             **{f"holdout_{k}": v for k, v in holdout_metrics.items()},
         }
         if cfg.eval_train:
-            train_metrics, _, _ = evaluate(model, train_loader, device, inverse_target)
+            train_metrics, _, _ = evaluate(run_model, train_loader, device,
+                                           inverse_target, amp, amp_dtype)
             record.update({f"train_{k}": v for k, v in train_metrics.items()})
         history.append(record)
 
@@ -205,7 +258,7 @@ def train_model(
         if is_improvement(cfg.monitor, score, best_score, cfg.min_delta):
             best_score = score
             best_state = copy.deepcopy(
-                {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
             )
             best_epoch = epoch
             best_metrics = dict(holdout_metrics)
@@ -230,8 +283,9 @@ def train_model(
                       f"{cfg.patience} epochs); best epoch {best_epoch}")
             break
 
-    # Restore the best checkpoint into the live model.
-    model.load_state_dict(best_state)
+    # Restore the best checkpoint into the caller's model (base_model is the
+    # object the caller passed in; torch.compile shares its parameters).
+    base_model.load_state_dict(best_state)
     return TrainResult(
         best_state=best_state,
         best_epoch=best_epoch,

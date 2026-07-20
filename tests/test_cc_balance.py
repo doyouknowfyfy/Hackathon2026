@@ -128,6 +128,33 @@ def test_explicit_block_mask_and_checkpoint():
         assert torch.allclose(p1, p2)
 
 
+def test_runtime_resolver_and_amp_noop_on_cpu():
+    from cc_balance import resolve_runtime
+    # CPU: every GPU switch resolves off, even when explicitly forced on.
+    rt = resolve_runtime(TrainConfig(device="cpu"))
+    assert rt["amp"] is False and rt["pin_memory"] is False and rt["cudnn_benchmark"] is False
+    forced = resolve_runtime(TrainConfig(device="cpu", amp=True, pin_memory=True))
+    assert forced["amp"] is False and forced["pin_memory"] is False  # AMP/pin are CUDA-only
+    # A CUDA-targeted config resolves the switches on (device object still valid
+    # without a GPU present; we don't instantiate it here).
+    rt_gpu = resolve_runtime(TrainConfig(device="cuda"))
+    assert rt_gpu["amp"] is True and rt_gpu["pin_memory"] is True
+
+    # Training with amp requested on CPU must run identically (no-op path).
+    data = make_synthetic_panel(SyntheticConfig(n_accounts=200, seed=5))
+    num, cat, y = data["numeric_nan"], data["categorical"], data["target"]
+    pre = Preprocessor().fit(num, y)
+    v, i, b = pre.transform_features(num)
+    ds = BalanceDataset(v, i, b, cat, pre.transform_target(y))
+    m = CreditBalanceTransformer(ModelConfig(n_features=num.shape[2],
+                                             cat_cardinalities=data["cat_cardinalities"],
+                                             d_model=32, n_heads=4, n_layers=1))
+    res = train_model(m, ds, ds, TrainConfig(max_epochs=2, patience=9, device="cpu",
+                                             amp=True, verbose=False),
+                      inverse_target=pre.inverse_target)
+    assert len(res.history) == 2 and res.best_metrics["rmse"] > 0
+
+
 def test_metrics_against_reference():
     y = np.array([1.0, 2.0, 3.0, 4.0])
     p = np.array([1.5, 2.0, 2.5, 5.0])

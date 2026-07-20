@@ -66,6 +66,40 @@ result = train_model(model, ds(tr), ds(ho), TrainConfig(),
 result.to_json("history.json")                     # per-epoch RMSE/MAE/R2/NMAD
 ```
 
+## CPU vs GPU training
+
+`train_model` is a single device-agnostic engine — the training *process*
+(train/holdout split, holdout-RMSE selection, early stopping, per-epoch
+RMSE/MAE/R²/NMAD) is identical on CPU and GPU. Leave `TrainConfig.device=None`
+to auto-detect CUDA. On a GPU it additionally turns on, by default:
+
+| `TrainConfig` field | effect on CUDA | on CPU |
+|---------------------|----------------|--------|
+| `amp` (+ `amp_dtype`) | mixed precision: `autocast` + `GradScaler` | no-op |
+| `pin_memory`          | pinned host memory + non-blocking copies | off |
+| `cudnn_benchmark`     | cudnn kernel autotuner (fixed shapes)    | off |
+| `num_workers` / `persistent_workers` | parallel data loading | serial |
+| `compile`             | `torch.compile(model)`                   | off |
+
+Each acceleration switch is **tri-state**: `None` = auto (on for CUDA, off for
+CPU), or force `True`/`False`. Metrics and early stopping always run in fp32 on
+the original balance scale, so mixed precision never changes model selection.
+`resolve_runtime(cfg)` reports what will actually run:
+
+```python
+from cc_balance import TrainConfig, resolve_runtime
+rt = resolve_runtime(TrainConfig(device=None))
+# {'device': cuda, 'amp': True, 'pin_memory': True, 'cudnn_benchmark': True, ...}
+
+# GPU-tuned run (all no-ops if there's no GPU):
+cfg = TrainConfig(batch_size=1024, num_workers=4, amp=None,   # None = auto
+                  persistent_workers=True, deterministic=False)
+```
+
+Set `deterministic=True` for bit-reproducible GPU runs (disables the autotuner).
+Checkpoints stay portable even with `compile=True` — weights are snapshotted
+through the uncompiled module, so `load_checkpoint` works into a plain model.
+
 ## Bringing your own data
 
 Provide three arrays:

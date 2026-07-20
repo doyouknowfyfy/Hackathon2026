@@ -154,6 +154,19 @@ class TrainConfig:
     eval_train: bool = True
     deterministic: bool = False           # set cudnn deterministic for GPU repro
 
+    # --- GPU acceleration (all no-ops on CPU) ---
+    # Each is tri-state: None -> auto (enabled on CUDA, off on CPU); True/False
+    # forces it. The training *process* (splits, selection, early stop, metrics)
+    # is identical either way — these only change how the math is executed.
+    amp: bool | None = None               # mixed precision (autocast + GradScaler)
+    amp_dtype: str = "float16"            # float16 | bfloat16 (CUDA autocast dtype)
+    pin_memory: bool | None = None        # pinned host memory for faster H2D copies
+    cudnn_benchmark: bool | None = None   # cudnn autotuner (fixed shapes -> faster)
+    persistent_workers: bool = False      # keep DataLoader workers alive across epochs
+    compile: bool = False                 # torch.compile the model (PyTorch 2.x)
+
     def __post_init__(self) -> None:
         if self.scheduler not in ("plateau", "cosine", "none"):
             raise ValueError(f"unknown scheduler {self.scheduler!r}")
+        if self.amp_dtype not in ("float16", "bfloat16"):
+            raise ValueError(f"amp_dtype must be float16 or bfloat16, got {self.amp_dtype!r}")

@@ -25,7 +25,9 @@ from .data import BalanceDataset, collate, move_batch
 from .tokenizer import CNNPatchTokenizer
 from .model import CreditBalanceTransformer, SinusoidalPositionalEncoding
 from .metrics import compute_metrics, rmse, mae, r2, nmad, is_improvement
-from .train import TrainResult, train_model, evaluate, make_loader, load_checkpoint
+from .train import (
+    TrainResult, train_model, evaluate, make_loader, load_checkpoint, resolve_runtime,
+)
 from .synthetic import (
     SyntheticConfig,
     make_synthetic_panel,
@@ -45,6 +47,7 @@ __all__ = [
     "compute_metrics", "rmse", "mae", "r2", "nmad", "is_improvement",
     # train
     "TrainResult", "train_model", "evaluate", "make_loader", "load_checkpoint",
+    "resolve_runtime",
     # synthetic
     "SyntheticConfig", "make_synthetic_panel", "train_holdout_split",
 ]
