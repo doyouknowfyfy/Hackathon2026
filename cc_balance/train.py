@@ -81,7 +81,7 @@ def resolve_runtime(cfg: TrainConfig) -> dict:
         "amp": amp,
         "amp_dtype": torch.float16 if cfg.amp_dtype == "float16" else torch.bfloat16,
         "pin_memory": _auto(cfg.pin_memory, on_cuda) and on_cuda,
-        "cudnn_benchmark": _auto(cfg.cudnn_benchmark, on_cuda) and not cfg.deterministic,
+        "cudnn_benchmark": _auto(cfg.cudnn_benchmark, on_cuda) and on_cuda and not cfg.deterministic,
     }
 
 
@@ -167,40 +167,43 @@ def train_model(
     # Resolve device + GPU-acceleration switches (all no-ops on CPU).
     rt = resolve_runtime(cfg)
     device, amp, amp_dtype = rt["device"], rt["amp"], rt["amp_dtype"]
-    if cfg.deterministic:
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    else:
-        torch.backends.cudnn.benchmark = rt["cudnn_benchmark"]
+    # Only touch cudnn globals on CUDA so a CPU run never leaks process-global
+    # state to later GPU models. Reset both flags explicitly so a prior
+    # deterministic run doesn't stick.
+    if device.type == "cuda":
+        torch.backends.cudnn.deterministic = cfg.deterministic
+        torch.backends.cudnn.benchmark = False if cfg.deterministic else rt["cudnn_benchmark"]
 
     model.to(device)
-    # Run the (optionally compiled) module for forward/backward, but always
-    # snapshot/restore weights through the original module so checkpoints keep
-    # clean keys (torch.compile otherwise prefixes them with "_orig_mod.").
-    base_model = model
-    run_model = torch.compile(model) if cfg.compile else model
+    if cfg.compile:
+        # Compile forward IN PLACE: routes model.predict()'s internal __call__
+        # through the compiled graph (a torch.compile wrapper would not, since
+        # .predict delegates back to the original module) and keeps state_dict
+        # keys clean (no "_orig_mod." prefix), so checkpoints stay portable.
+        model.compile()
 
     train_loader = make_loader(train_dataset, cfg, shuffle=True, pin_memory=rt["pin_memory"])
     holdout_loader = make_loader(holdout_dataset, cfg, shuffle=False, pin_memory=rt["pin_memory"])
 
     optimizer = torch.optim.AdamW(
-        run_model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
     scheduler = _build_scheduler(optimizer, cfg)
     loss_fn = nn.MSELoss()
-    # GradScaler stabilises fp16 gradients; disabled (pass-through) off-CUDA/no-AMP.
-    scaler = GradScaler(device.type, enabled=amp)
+    # GradScaler stabilises fp16 gradients; bf16 has fp32-equivalent range and
+    # needs no scaling, so enable only for fp16. Disabled == pass-through.
+    scaler = GradScaler(device.type, enabled=amp and amp_dtype == torch.float16)
 
     if cfg.verbose:
         print(f"runtime: device={device.type} amp={amp} "
               f"({cfg.amp_dtype if amp else 'off'}) pin_memory={rt['pin_memory']} "
-              f"cudnn_benchmark={torch.backends.cudnn.benchmark} compile={cfg.compile}")
+              f"cudnn_benchmark={rt['cudnn_benchmark']} compile={cfg.compile}")
 
     lower_better = cfg.monitor in ("rmse", "mae", "nmad")
     best_score = math.inf if lower_better else -math.inf
     # CPU clone (matches the per-epoch snapshot below) so best_state is always
     # portable, even in the pathological no-improvement case.
-    best_state = {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     best_epoch = 0
     best_metrics: dict[str, float] = {}
     history: list[dict] = []
@@ -209,14 +212,14 @@ def train_model(
 
     for epoch in range(1, cfg.max_epochs + 1):
         # ---- train ----
-        run_model.train()
+        model.train()
         running = 0.0
         n_seen = 0
         for batch in train_loader:
             batch = move_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                pred = run_model.predict(batch)
+                pred = model.predict(batch)
                 loss = loss_fn(pred, batch["target"])
             scaler.scale(loss).backward()
             if cfg.grad_clip is not None:
@@ -230,7 +233,7 @@ def train_model(
         train_loss = running / max(1, n_seen)
 
         # ---- evaluate (original scale) ----
-        holdout_metrics, _, _ = evaluate(run_model, holdout_loader, device,
+        holdout_metrics, _, _ = evaluate(model, holdout_loader, device,
                                          inverse_target, amp, amp_dtype)
 
         cur_lr = optimizer.param_groups[0]["lr"]
@@ -241,7 +244,7 @@ def train_model(
             **{f"holdout_{k}": v for k, v in holdout_metrics.items()},
         }
         if cfg.eval_train:
-            train_metrics, _, _ = evaluate(run_model, train_loader, device,
+            train_metrics, _, _ = evaluate(model, train_loader, device,
                                            inverse_target, amp, amp_dtype)
             record.update({f"train_{k}": v for k, v in train_metrics.items()})
         history.append(record)
@@ -258,7 +261,7 @@ def train_model(
         if is_improvement(cfg.monitor, score, best_score, cfg.min_delta):
             best_score = score
             best_state = copy.deepcopy(
-                {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
+                {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             )
             best_epoch = epoch
             best_metrics = dict(holdout_metrics)
@@ -283,9 +286,9 @@ def train_model(
                       f"{cfg.patience} epochs); best epoch {best_epoch}")
             break
 
-    # Restore the best checkpoint into the caller's model (base_model is the
-    # object the caller passed in; torch.compile shares its parameters).
-    base_model.load_state_dict(best_state)
+    # Restore the best checkpoint into the caller's model (in-place compile means
+    # this is the same object throughout, with clean state_dict keys).
+    model.load_state_dict(best_state)
     return TrainResult(
         best_state=best_state,
         best_epoch=best_epoch,

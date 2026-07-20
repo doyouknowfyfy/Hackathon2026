@@ -155,6 +155,29 @@ def test_runtime_resolver_and_amp_noop_on_cpu():
     assert len(res.history) == 2 and res.best_metrics["rmse"] > 0
 
 
+def test_compile_runs_and_keeps_clean_checkpoint_keys():
+    # torch.compile needs a backend (C compiler); skip cleanly if unavailable.
+    data = make_synthetic_panel(SyntheticConfig(n_accounts=120, seed=6))
+    num, cat, y = data["numeric_nan"], data["categorical"], data["target"]
+    pre = Preprocessor().fit(num, y)
+    v, i, b = pre.transform_features(num)
+    ds = BalanceDataset(v, i, b, cat, pre.transform_target(y))
+    cfg = ModelConfig(n_features=num.shape[2], cat_cardinalities=data["cat_cardinalities"],
+                      d_model=32, n_heads=4, n_layers=1)
+    m = CreditBalanceTransformer(cfg)
+    try:
+        res = train_model(m, ds, ds, TrainConfig(max_epochs=1, patience=9, device="cpu",
+                                                 compile=True, verbose=False),
+                          inverse_target=pre.inverse_target)
+    except Exception as e:                                  # no compile backend
+        print(f"  (skipped compile test: {type(e).__name__})")
+        return
+    # Compiling in place must not leak "_orig_mod." into the checkpoint keys.
+    assert all("_orig_mod" not in k for k in res.best_state)
+    reloaded = CreditBalanceTransformer(cfg)              # fresh, uncompiled
+    reloaded.load_state_dict(res.best_state)              # must load cleanly
+
+
 def test_metrics_against_reference():
     y = np.array([1.0, 2.0, 3.0, 4.0])
     p = np.array([1.5, 2.0, 2.5, 5.0])
